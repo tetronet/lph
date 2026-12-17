@@ -32,6 +32,13 @@ It's very straight forward, just open the program, press "Create new LPH file" a
 5) And on the LPH Editor's side, type in the address of the viewer. It's gonna be displayed as a pop-up window, and in the title of the viewer, so you won't forget it. Also press the "Tetronet Address" mark
 6) Enjoy!
 
+### If the tetronet providing server requires a login/password inspection before letting you in
+1) Create `auth.txt` in the EXE's folder
+2) Put your login on the first line
+3) Put your password on the second line
+4) Save it
+5) It will hopefully work
+
 ### Moments
 Viewer will send cursor movement to the editor, but for some reason until you press Force Redraw in the editor, the cursor is not erasing after a movement, so just press it once. Also tetronet can be laggy, so if you don't need NAT traversal because you're drawing between 2 computers in the same LAN, just use TCP sockets.
 
