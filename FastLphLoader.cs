@@ -4,6 +4,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace LPH_Edit_Viewer
 {
@@ -52,15 +53,19 @@ namespace LPH_Edit_Viewer
         /// <param name="length">How many bytes of <paramref name="input"/> to read</param>
         /// <param name="defaultColorWhenMissing">Viewer behaviour: "point x y" and "line x1 y1 x2 y2" without a color are drawn blue (Editor skips them)</param>
         /// <param name="onProgress">Gets called after each block with the count of lines processed in it</param>
+        /// <param name="view">Zoom and offset; null means 1x, exactly like before zoom existed</param>
+        /// <param name="cancellation">Checked before every block; a newer redraw (e.g. after zooming) cancels the old one.
+        /// Cancellation just stops drawing, without an exception: it happens on every wheel step, and the debugger would log each exception</param>
         /// <returns>How many lines were processed (invalid objects are not counted)</returns>
-        public static long Render(Stream input, long length, PixelCanvas canvas, object renderLock, bool defaultColorWhenMissing, Action<int>? onProgress = null)
+        public static long Render(Stream input, long length, PixelCanvas canvas, object renderLock, bool defaultColorWhenMissing, Action<int>? onProgress = null,
+            ViewTransform? view = null, CancellationToken cancellation = default)
         {
-            Renderer renderer = new(canvas, defaultColorWhenMissing);
+            Renderer renderer = new(canvas, defaultColorWhenMissing, view ?? ViewTransform.Identity);
             byte[] buffer = new byte[BLOCK_SIZE];
             int filled = 0;
             long remaining = length;
             long total = 0;
-            while (true)
+            while (!cancellation.IsCancellationRequested)
             {
                 if (filled == buffer.Length)
                 {
@@ -100,12 +105,14 @@ namespace LPH_Edit_Viewer
             private readonly PolylineAssembler polylines = new();
             private readonly Pen pen = new(Color.Black);
             private readonly Rectangle bounds;
+            private readonly ViewTransform view;
             // GDI+ drew something since the last direct pixel write
             private bool gdiUsed = false;
 
-            public Renderer(PixelCanvas canvas, bool defaultColorWhenMissing)
+            public Renderer(PixelCanvas canvas, bool defaultColorWhenMissing, ViewTransform view)
             {
                 this.canvas = canvas;
+                this.view = view;
                 this.defaultColorWhenMissing = defaultColorWhenMissing;
                 bounds = new Rectangle(0, 0, canvas.Width, canvas.Height);
             }
@@ -160,9 +167,26 @@ namespace LPH_Edit_Viewer
                     {
                         return false;
                     }
-                    if (!TryCoord(Token(1, line, starts, ends), canvas.Width, out int x) || !TryCoord(Token(2, line, starts, ends), canvas.Height, out int y))
+                    int x, y;
+                    if (view.IsIdentity)
                     {
-                        return false;
+                        if (!TryCoord(Token(1, line, starts, ends), canvas.Width, out x) || !TryCoord(Token(2, line, starts, ends), canvas.Height, out y))
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        if (!TryWorld(Token(1, line, starts, ends), out double worldX) || !TryWorld(Token(2, line, starts, ends), out double worldY))
+                        {
+                            return false;
+                        }
+                        double screenX = view.ToScreenX(worldX, canvas.Width);
+                        double screenY = view.ToScreenY(worldY, canvas.Height);
+                        // far outside the canvas (a point reaches 4 px at most): valid, just not visible
+                        bool visible = screenX > -8 && screenX < canvas.Width + 8 && screenY > -8 && screenY < canvas.Height + 8;
+                        x = visible ? (int)Math.Floor(screenX) : int.MinValue;
+                        y = visible ? (int)Math.Floor(screenY) : int.MinValue;
                     }
                     int argb;
                     if (defaultColor)
@@ -173,7 +197,10 @@ namespace LPH_Edit_Viewer
                     {
                         return false;
                     }
-                    StampPoint(x, y, argb);
+                    if (x != int.MinValue)
+                    {
+                        StampPoint(x, y, argb);
+                    }
                     return true;
                 }
                 if (kind.SequenceEqual("line"u8))
@@ -183,10 +210,27 @@ namespace LPH_Edit_Viewer
                     {
                         return false;
                     }
-                    if (!TryCoord(Token(1, line, starts, ends), canvas.Width, out int x1) || !TryCoord(Token(2, line, starts, ends), canvas.Height, out int y1)
-                        || !TryCoord(Token(3, line, starts, ends), canvas.Width, out int x2) || !TryCoord(Token(4, line, starts, ends), canvas.Height, out int y2))
+                    int x1, y1, x2, y2;
+                    bool visible = true;
+                    if (view.IsIdentity)
                     {
-                        return false;
+                        if (!TryCoord(Token(1, line, starts, ends), canvas.Width, out x1) || !TryCoord(Token(2, line, starts, ends), canvas.Height, out y1)
+                            || !TryCoord(Token(3, line, starts, ends), canvas.Width, out x2) || !TryCoord(Token(4, line, starts, ends), canvas.Height, out y2))
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        if (!TryWorld(Token(1, line, starts, ends), out double wx1) || !TryWorld(Token(2, line, starts, ends), out double wy1)
+                            || !TryWorld(Token(3, line, starts, ends), out double wx2) || !TryWorld(Token(4, line, starts, ends), out double wy2))
+                        {
+                            return false;
+                        }
+                        double sx1 = view.ToScreenX(wx1, canvas.Width), sy1 = view.ToScreenY(wy1, canvas.Height);
+                        double sx2 = view.ToScreenX(wx2, canvas.Width), sy2 = view.ToScreenY(wy2, canvas.Height);
+                        visible = ViewTransform.ClipToCanvas(ref sx1, ref sy1, ref sx2, ref sy2, canvas.Width, canvas.Height, out Point a, out Point b);
+                        (x1, y1, x2, y2) = (a.X, a.Y, b.X, b.Y);
                     }
                     int argb;
                     if (defaultColor)
@@ -197,9 +241,12 @@ namespace LPH_Edit_Viewer
                     {
                         return false;
                     }
-                    pen.Color = Color.FromArgb(argb);
-                    canvas.Graphics.DrawLine(pen, x1, y1, x2, y2);
-                    gdiUsed = true;
+                    if (visible)
+                    {
+                        pen.Color = Color.FromArgb(argb);
+                        canvas.Graphics.DrawLine(pen, x1, y1, x2, y2);
+                        gdiUsed = true;
+                    }
                     return true;
                 }
                 if (kind.SequenceEqual("polyline"u8) || kind.SequenceEqual("pld"u8))
@@ -209,7 +256,7 @@ namespace LPH_Edit_Viewer
                         polylines.ReceiveData(Encoding.UTF8.GetString(line));
                         if (polylines.TryTakePolyline(out PolylineObject polyline))
                         {
-                            polyline.Draw(canvas.Graphics, bounds);
+                            polyline.Draw(canvas.Graphics, canvas.Width, canvas.Height, view);
                             gdiUsed = true;
                         }
                     }
@@ -275,6 +322,38 @@ namespace LPH_Edit_Viewer
             {
                 return false;
             }
+        }
+
+        private static readonly double[] Pow10Double = CreatePow10Double();
+
+        /// <summary>
+        /// World coordinate as double, for zoomed views.
+        /// </summary>
+        private static bool TryWorld(ReadOnlySpan<byte> token, out double result)
+        {
+            if (TryParseFast(token, out long mantissa, out int scale))
+            {
+                result = mantissa / Pow10Double[scale];
+                return true;
+            }
+            if (TryParseSlow(token, out decimal d))
+            {
+                result = (double)d;
+                return true;
+            }
+            result = 0;
+            return false;
+        }
+
+        private static double[] CreatePow10Double()
+        {
+            double[] result = new double[19];
+            result[0] = 1;
+            for (int i = 1; i < result.Length; i++)
+            {
+                result[i] = result[i - 1] * 10;
+            }
+            return result;
         }
 
         /// <summary>

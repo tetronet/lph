@@ -30,6 +30,10 @@ namespace LPH_Edit_Viewer
         private Bitmap pictureOnScreen;
         // pictureOnScreen and tempGraphics belong to it; the fast loader writes its pixels directly
         private PixelCanvas canvas;
+        private ZoomPanController zoom = null!;
+        private CancellationTokenSource redrawCancellation = new();
+        // title without the zoom part
+        private string baseTitle = "LPH Viewer";
         //private UdpClient serialPort;
         private IPEndPoint communicatingWith;
         private string AcceptOnlyFromLogin = "";
@@ -70,7 +74,7 @@ namespace LPH_Edit_Viewer
         private bool usingTetronet = false;
         private IModem? Modem;
         private SRTPClient? ReliableTetronetClient;
-        private const int CHUNK_SIZE = 8000;
+        private int CHUNK_SIZE = 8000;
         private int RetransmittedPacketCount = 0;
         // session key, derived when the editor asks for encryption
         private byte[] AesKey = new byte[Aes256Helper.KEY_SIZE];
@@ -95,6 +99,13 @@ namespace LPH_Edit_Viewer
             pictureOnScreen = canvas.Bitmap;
             tempGraphics = canvas.Graphics;
             graphics = panel1.CreateGraphics();
+            baseTitle = Text;
+            zoom = new ZoomPanController(panel1, this);
+            zoom.ViewChanged += delegate ()
+            {
+                ShowTitle();
+                RequestRedraw();
+            };
             if (filename != "")
             {
                 lphData.Init(filename);
@@ -121,16 +132,41 @@ namespace LPH_Edit_Viewer
 
         }
 
-        private void ForceRedraw(DiskStringBuilder toParse, bool deleteBeforeRedrawing)
+        /// <summary>
+        /// Redraws everything in the background; a newer request (e.g. the next mouse wheel step) cancels the one still running.
+        /// </summary>
+        private void RequestRedraw()
+        {
+            CancellationTokenSource cancellation = new();
+            Interlocked.Exchange(ref redrawCancellation, cancellation).Cancel();
+            Task.Run(delegate ()
+            {
+                try
+                {
+                    ForceRedraw(lphData, true, cancellation.Token);
+                }
+                catch (Exception ex)
+                {
+                    Interaction.MsgBox($"Error: {ex}", MsgBoxStyle.Critical, "Tsu-k Interruptive Window");
+                }
+            });
+        }
+
+        private void ForceRedraw(DiskStringBuilder toParse, bool deleteBeforeRedrawing, CancellationToken cancellation = default)
         {
             // only one redraw at a time, otherwise one redraw clears the picture in the middle of another
             lock (_redrawLock)
             {
-                ForceRedrawUnsafe(toParse, deleteBeforeRedrawing);
+                // a newer redraw is already waiting: this one would be drawn just to be cleared
+                if (cancellation.IsCancellationRequested)
+                {
+                    return;
+                }
+                ForceRedrawUnsafe(toParse, deleteBeforeRedrawing, cancellation);
             }
         }
 
-        private void ForceRedrawUnsafe(DiskStringBuilder toParse, bool deleteBeforeRedrawing)
+        private void ForceRedrawUnsafe(DiskStringBuilder toParse, bool deleteBeforeRedrawing, CancellationToken cancellation)
         {
             if (deleteBeforeRedrawing)
             {
@@ -150,7 +186,14 @@ namespace LPH_Edit_Viewer
             }
             // the fast loader uses its own polyline assembler, so polylines from previous redraws or from the network are not drawn again
             using Stream snapshot = toParse.OpenSnapshotReader(out long length);
-            FastLphLoader.Render(snapshot, length, canvas, _renderLock, defaultColorWhenMissing: true, processed => objectsRendered += processed);
+            FastLphLoader.Render(snapshot, length, canvas, _renderLock, defaultColorWhenMissing: true, processed => objectsRendered += processed,
+                zoom?.View, cancellation);
+        }
+
+        private void ShowTitle()
+        {
+            ViewTransform view = zoom?.View ?? ViewTransform.Identity;
+            Text = view.IsIdentity ? baseTitle : $"{baseTitle} [zoom {view}, Home = 1x]";
         }
 
         private void ForceRedraw(string toParse, bool deleteBeforeRedrawing)
@@ -582,17 +625,7 @@ namespace LPH_Edit_Viewer
 
         private void button4_Click(object sender, EventArgs e)
         {
-            Task.Run(delegate ()
-            {
-                try
-                {
-                    ForceRedraw(lphData, true);
-                }
-                catch (Exception ex)
-                {
-                    Interaction.MsgBox($"Error: {ex}", MsgBoxStyle.Critical, "Tsu-k Interruptive Window");
-                }
-            });
+            RequestRedraw();
         }
         private long lastCursorPacket = 0;
         private Point lastCursorPos = new();
@@ -604,8 +637,8 @@ namespace LPH_Edit_Viewer
             {
                 lastCursorPacket = DateTime.Now.Ticks;
                 int red = isCursorPressing ? 1 : 0;
-                DebugWriter.WriteDebug("curpos was sent to the port: " + $"curpos {(decimal)e.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100} {red} 0 0 255 {mouseButton}\r\n");
-                Task.Run(() => Write($"curpos {(decimal)e.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100} {red} 0 0 255 {mouseButton}\r\n")); // curpos = cursor position `curpos <x> <y> <r> <g> <b> <cursor_id> <mouse_button>`
+                DebugWriter.WriteDebug("curpos was sent to the port: " + $"curpos {Helpers.PixelToLph(e.X, panel1.Width, zoom.View, false)} {Helpers.PixelToLph(e.Y, panel1.Height, zoom.View, true)} {red} 0 0 255 {mouseButton}\r\n");
+                Task.Run(() => Write($"curpos {Helpers.PixelToLph(e.X, panel1.Width, zoom.View, false)} {Helpers.PixelToLph(e.Y, panel1.Height, zoom.View, true)} {red} 0 0 255 {mouseButton}\r\n")); // curpos = cursor position `curpos <x> <y> <r> <g> <b> <cursor_id> <mouse_button>`
                 lastCursorPos = e.Location;
             }
         }
@@ -634,7 +667,7 @@ namespace LPH_Edit_Viewer
                         break;
                 }
                 int red = isCursorPressing ? 1 : 0;
-                Task.Run(() => Write($"curpos {(decimal)e.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100} {red} 0 0 255 {mouseButton}\r\n")); // curpos = cursor position `curpos <x> <y> <r> <g> <b> <cursor_id> <mouse_button>`
+                Task.Run(() => Write($"curpos {Helpers.PixelToLph(e.X, panel1.Width, zoom.View, false)} {Helpers.PixelToLph(e.Y, panel1.Height, zoom.View, true)} {red} 0 0 255 {mouseButton}\r\n")); // curpos = cursor position `curpos <x> <y> <r> <g> <b> <cursor_id> <mouse_button>`
             }
         }
 
@@ -647,22 +680,12 @@ namespace LPH_Edit_Viewer
             isCursorPressing = false;
             mouseButton = 0;
             int red = isCursorPressing ? 1 : 0;
-            Task.Run(() => Write($"curpos {(decimal)e.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100} {red} 0 0 255 {mouseButton}\r\n")); // curpos = cursor position `curpos <x> <y> <r> <g> <b> <cursor_id> <mouse_button>`
+            Task.Run(() => Write($"curpos {Helpers.PixelToLph(e.X, panel1.Width, zoom.View, false)} {Helpers.PixelToLph(e.Y, panel1.Height, zoom.View, true)} {red} 0 0 255 {mouseButton}\r\n")); // curpos = cursor position `curpos <x> <y> <r> <g> <b> <cursor_id> <mouse_button>`
         }
 
         private void Viewer_Shown(object sender, EventArgs e)
         {
-            Task.Run(delegate ()
-            {
-                try
-                {
-                    ForceRedraw(lphData, true);
-                }
-                catch (Exception ex)
-                {
-                    Interaction.MsgBox($"Error: {ex}", MsgBoxStyle.Critical, "Tsu-k Interruptive Window");
-                }
-            });
+            RequestRedraw();
         }
 
         private void RenderedObjectCountUpdater_Tick(object sender, EventArgs e)
@@ -758,6 +781,17 @@ namespace LPH_Edit_Viewer
             receiveBuffer.Close(); // отпускаем поток приёма, если он ждёт места в буфере
             try
             {
+                if (Modem?.IsModemConnected == true)
+                {
+                    try
+                    {
+                        Modem.Drop(true);
+                    }
+                    catch (VirtualModemsCannotDisconnectCarefullyException)
+                    {
+
+                    }
+                }
                 serialPort?.Close();
                 lphData?.Dispose();
             }
@@ -784,7 +818,11 @@ namespace LPH_Edit_Viewer
 
         private void ChangeWindowTitle(string newTitle)
         {
-            Invoke(delegate () { Text = newTitle; });
+            Invoke(delegate ()
+            {
+                baseTitle = newTitle;
+                ShowTitle();
+            });
         }
 
         private void button5_Click(object sender, EventArgs e)
@@ -803,7 +841,7 @@ namespace LPH_Edit_Viewer
                         break;
                     }
                     lphData.Clear();
-                    ForceRedraw(lphData, true);
+                    RequestRedraw();
                     break;
                 case "cnc_lst":
                     if (!IsConnectionActive || !WasLoginOk || !WasPasswordOk || !IsBufferReady)
@@ -811,7 +849,7 @@ namespace LPH_Edit_Viewer
                         break;
                     }
                     lphData.RemoveLastObject();
-                    Task.Run(delegate () { ForceRedraw(lphData, true); });
+                    RequestRedraw();
                     break;
                 case "cnt":
                     IsConnectionActive = true;
@@ -1039,12 +1077,20 @@ namespace LPH_Edit_Viewer
             if (config[1] == "virtual")
             {
                 DebugWriter.WriteDebug("Switching modes: tetronet will be using Virtual Modem to connect");
-                Modem = new VirtualModem(config[2], new(), rawWs:config[3] == "websocket");
+                Modem = TetronetConnection.CreateVirtualModem(config[2], rawWs: config[3] == "websocket");
             }
             else if (config[1] == "ciocil")
             {
                 DebugWriter.WriteDebug("Switching modes: tetronet will be using Low Latency Physical Modem to connect");
-                Modem = new LowLatencyPhysicalModem(config[2].Split(' ')[0], int.Parse(config[2].Split(' ')[1]), config[3] == "serport" ? L1Types.L1_SERIAL : L1Types.L1_INET_TCP, true);
+                if (config[3] == "udp")
+                {
+                    Modem = new LowLatencyPhysicalModem(config[2], 0, L1Types.L1_INET_UDP, false);
+                }
+                else
+                {
+                    Modem = new LowLatencyPhysicalModem(config[2].Split(' ')[0], int.Parse(config[2].Split(' ')[1]), config[3] == "serport" ? L1Types.L1_SERIAL : L1Types.L1_INET_TCP, true);
+                }
+                CHUNK_SIZE = 1024;
             }
             else
             {

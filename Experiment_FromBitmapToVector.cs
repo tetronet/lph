@@ -60,8 +60,8 @@ namespace LPH_Edit_Viewer
                         {
                             try
                             {
-                                decimal x_percent = (decimal)j / bitmap.Width * 100;
-                                decimal y_percent = (decimal)i / bitmap.Height * 100;
+                                string x_percent = Helpers.PixelToLph(j, bitmap.Width);
+                                string y_percent = Helpers.PixelToLph(i, bitmap.Height);
                                 Color pixel = bitmap.GetPixel(j, i);
                                 output.Append($"point {x_percent} {y_percent} {Helpers.ColorToLph(pixel)}\n");
                                 pixelsConverted++;

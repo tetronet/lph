@@ -27,14 +27,19 @@ namespace LPH_Edit_Viewer
         //private List<RenderObject> renderQueue = new List<RenderObject>();
         private PolylineAssembler polylineAsm = new();
         // misc
-        private bool isPresetLoaded = false;
         private object _renderLock = new();
         private bool hostSaved = false;
         private bool polylineDrawing = false;
         private int drawnPolylinesCount = 0;
         private int receivedPolylinesCount = 0;
         // drawing
-        private bool isRedrawing = false;
+        private ZoomPanController zoom;
+        private CancellationTokenSource redrawCancellation = new();
+        private readonly object _redrawLock = new();
+        // title without the zoom part
+        private string baseTitle = "LPH Editor";
+        // "Fill with Lines": lines per pixel row of the current view, so the fill doesn't fall apart when zoomed in
+        private const int FILL_LINES_PER_PIXEL = 5;
         private Graphics graphics;
         private Graphics tempGraphics;
         private Graphics overlayGraphics;
@@ -106,6 +111,17 @@ namespace LPH_Edit_Viewer
             overlayBitmap = new Bitmap(panel1.Width, panel1.Height);
             overlayGraphics = Graphics.FromImage(overlayBitmap);
             tempGraphics = canvas.Graphics;
+            baseTitle = Text;
+            zoom = new ZoomPanController(panel1, this)
+            {
+                // a brush stroke or a two-click tool keeps screen pixels of the current view: don't change it in the middle
+                CanChangeView = () => !polylineDrawing && !isSecondClick
+            };
+            zoom.ViewChanged += delegate ()
+            {
+                ShowTitle();
+                RequestRedraw();
+            };
             if (whatIsCarried)
             {
                 if (filename != "")
@@ -149,7 +165,7 @@ namespace LPH_Edit_Viewer
                             lock (_renderLock)
                             {
                                 //renderQueue.Add(polylineAsm.AvailablePolyline);
-                                polyline.Draw(tempGraphics, new Rectangle(Point.Empty, panel1.Size));
+                                polyline.Draw(tempGraphics, panel1.Width, panel1.Height, zoom.View);
                             }
                         }
                         else
@@ -209,22 +225,54 @@ namespace LPH_Edit_Viewer
             });
         }
 
-        private void ParseOutputExpression()
+        /// <summary>
+        /// Redraws the whole drawing in the background for the current zoom; a newer request (e.g. the next mouse wheel step) cancels the one still running.
+        /// </summary>
+        /// <param name="clear">Clear the canvas first (not needed for the very first draw)</param>
+        private void RequestRedraw(bool clear = true)
         {
-            if (!isRedrawing)
+            CancellationTokenSource cancellation = new();
+            Interlocked.Exchange(ref redrawCancellation, cancellation).Cancel();
+            Task.Run(delegate ()
             {
-                isRedrawing = true;
                 try
                 {
-                    using Stream snapshot = outputExpression.OpenSnapshotReader(out long length);
-                    FastLphLoader.Render(snapshot, length, canvas, _renderLock, defaultColorWhenMissing: false);
+                    // only one redraw at a time, otherwise one redraw clears the picture in the middle of another
+                    lock (_redrawLock)
+                    {
+                        // a newer redraw is already waiting: this one would be drawn just to be cleared
+                        if (cancellation.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        if (clear)
+                        {
+                            lock (_renderLock)
+                            {
+                                graphics.Clear(Color.White);
+                                tempGraphics.Clear(Color.White);
+                            }
+                        }
+                        using Stream snapshot = outputExpression.OpenSnapshotReader(out long length);
+                        FastLphLoader.Render(snapshot, length, canvas, _renderLock, defaultColorWhenMissing: false, null, zoom.View, cancellation.Token);
+                    }
                 }
-                finally
+                catch (Exception ex)
                 {
-                    isPresetLoaded = true;
-                    isRedrawing = false;
+                    Interaction.MsgBox($"Error happened while rendering this buffer: {ex}", MsgBoxStyle.Critical, "Tsu-k Interruptive Window");
                 }
-            }
+            });
+        }
+
+        /// <summary>
+        /// LPH coordinates of a screen pixel in the current view.
+        /// </summary>
+        private string WX(int pixelX) => Helpers.PixelToLph(pixelX, panel1.Width, zoom.View, false);
+        private string WY(int pixelY) => Helpers.PixelToLph(pixelY, panel1.Height, zoom.View, true);
+
+        private void ShowTitle()
+        {
+            Text = zoom.View.IsIdentity ? baseTitle : $"{baseTitle} [zoom {zoom.View}, Home = 1x]";
         }
 
         private void Edit_Load(object sender, EventArgs e)
@@ -281,6 +329,11 @@ namespace LPH_Edit_Viewer
         private Point clickPos = new Point();
         private void panel1_MouseClick(object sender, MouseEventArgs e)
         {
+            if (ZoomPanController.IsPanButton(e))
+            {
+                // the middle button drags the picture, it doesn't draw
+                return;
+            }
             try
             {
                 switch (instrument)
@@ -300,7 +353,7 @@ namespace LPH_Edit_Viewer
                                 tempGraphics.DrawLine(new Pen(currentColor), clickPos, new Point(e.X, e.Y));
                             }
                             isSecondClick = false;
-                            string toRender1 = $"line {(decimal)clickPos.X / panel1.Width * 100} {(decimal)clickPos.Y / panel1.Height * 100} {(decimal)e.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100} {Helpers.ColorToLph(currentColor)}\n";
+                            string toRender1 = $"line {WX(clickPos.X)} {WY(clickPos.Y)} {WX(e.X)} {WY(e.Y)} {Helpers.ColorToLph(currentColor)}\n";
                             outputExpression.Append(toRender1);
                             if (TransmitPictureToSerialPort)
                                 Task.Run(() => Write(toRender1.Replace("\n", "\r\n")));
@@ -322,9 +375,9 @@ namespace LPH_Edit_Viewer
                                 tempGraphics.FillEllipse(new SolidBrush(currentColor), clickPos.X - 2, clickPos.Y - 2, 4, 4);
                             }
                             isSecondClick = false;
-                            string toRender2 = $"line {(decimal)clickPos.X / panel1.Width * 100} {(decimal)clickPos.Y / panel1.Height * 100} {(decimal)e.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100} {Helpers.ColorToLph(currentColor)}\n" +
-                                $"point {(decimal)e.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100} {Helpers.ColorToLph(currentColor)}\n" +
-                                $"point {(decimal)clickPos.X / panel1.Width * 100} {(decimal)clickPos.Y / panel1.Height * 100} {Helpers.ColorToLph(currentColor)}\n";
+                            string toRender2 = $"line {WX(clickPos.X)} {WY(clickPos.Y)} {WX(e.X)} {WY(e.Y)} {Helpers.ColorToLph(currentColor)}\n" +
+                                $"point {WX(e.X)} {WY(e.Y)} {Helpers.ColorToLph(currentColor)}\n" +
+                                $"point {WX(clickPos.X)} {WY(clickPos.Y)} {Helpers.ColorToLph(currentColor)}\n";
                             outputExpression.Append(toRender2);
                             if (TransmitPictureToSerialPort)
                                 Task.Run(() => Write(toRender2.Replace("\n", "\r\n")));
@@ -336,7 +389,7 @@ namespace LPH_Edit_Viewer
                         {
                             tempGraphics.FillEllipse(new Pen(currentColor).Brush, e.X - 2, e.Y - 2, 4, 4);
                         }
-                        string toRender3 = $"point {(decimal)e.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100} {Helpers.ColorToLph(currentColor)}\n";
+                        string toRender3 = $"point {WX(e.X)} {WY(e.Y)} {Helpers.ColorToLph(currentColor)}\n";
                         outputExpression.Append(toRender3);
                         if (TransmitPictureToSerialPort)
                             Task.Run(() => Write(toRender3.Replace("\n", "\r\n")));
@@ -355,10 +408,10 @@ namespace LPH_Edit_Viewer
                                 tempGraphics.DrawRectangle(new Pen(currentColor), new Rectangle(clickPos, new Size(e.X - clickPos.X, e.Y - clickPos.Y)));
                             }
                             isSecondClick = false;
-                            string toRender4 = $"line {(decimal)clickPos.X / panel1.Width * 100} {(decimal)clickPos.Y / panel1.Height * 100} {(decimal)e.X / panel1.Width * 100} {(decimal)clickPos.Y / panel1.Height * 100} {Helpers.ColorToLph(currentColor)}\n" +
-                                $"line {(decimal)clickPos.X / panel1.Width * 100} {(decimal)clickPos.Y / panel1.Height * 100} {(decimal)clickPos.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100} {Helpers.ColorToLph(currentColor)}\n" +
-                                $"line {(decimal)e.X / panel1.Width * 100} {(decimal)clickPos.Y / panel1.Height * 100} {(decimal)e.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100} {Helpers.ColorToLph(currentColor)}\n" +
-                                $"line {(decimal)clickPos.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100} {(decimal)e.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100} {Helpers.ColorToLph(currentColor)}\n";
+                            string toRender4 = $"line {WX(clickPos.X)} {WY(clickPos.Y)} {WX(e.X)} {WY(clickPos.Y)} {Helpers.ColorToLph(currentColor)}\n" +
+                                $"line {WX(clickPos.X)} {WY(clickPos.Y)} {WX(clickPos.X)} {WY(e.Y)} {Helpers.ColorToLph(currentColor)}\n" +
+                                $"line {WX(e.X)} {WY(clickPos.Y)} {WX(e.X)} {WY(e.Y)} {Helpers.ColorToLph(currentColor)}\n" +
+                                $"line {WX(clickPos.X)} {WY(e.Y)} {WX(e.X)} {WY(e.Y)} {Helpers.ColorToLph(currentColor)}\n";
                             outputExpression.Append(toRender4);
                             if (TransmitPictureToSerialPort)
                                 Task.Run(() => Write(toRender4.Replace("\n", "\r\n")));
@@ -379,18 +432,25 @@ namespace LPH_Edit_Viewer
                                 Point eCopy = new Point(e.X, Math.Max(clickPos.Y, e.Y));
                                 clickPos = new Point();
                                 //MessageBox.Show("it worked for {(float)clickPos.Y / panel1.Height * 100} to {(float)e.Y / panel1.Height * 100}");
-                                for (decimal i = (decimal)clickPosCopy.Y / panel1.Height * 100; i < (decimal)eCopy.Y / panel1.Height * 100; i += 0.02m)
+                                // several lines per pixel row, so the fill stays solid when zoomed in later
+                                string fillX1 = WX(clickPosCopy.X);
+                                string fillX2 = WX(eCopy.X);
+                                string fillColor = Helpers.ColorToLph(currentColor);
+                                for (int row = clickPosCopy.Y; row < eCopy.Y; row++)
                                 {
-                                    //Console.WriteLine("edit.cs filling: " + i.ToString());          
-                                    int x_line = clickPosCopy.X;
-                                    int y_line = (int)(panel1.Height * i / 100);
-                                    int x_end_line = eCopy.X;
-                                    int y_end_line = (int)(panel1.Height * i / 100);
                                     lock (_renderLock)
                                     {
-                                        tempGraphics.DrawLine(new Pen(currentColor), x_line, y_line, x_end_line, y_end_line);
+                                        tempGraphics.DrawLine(new Pen(currentColor), clickPosCopy.X, row, eCopy.X, row);
                                     }
-                                    string lineObjectForAddingAndTransmittingFill = $"line {(decimal)clickPosCopy.X / panel1.Width * 100} {i} {(decimal)eCopy.X / panel1.Width * 100} {i} {Helpers.ColorToLph(currentColor)}\n";
+                                    StringBuilder rowLines = new();
+                                    for (int sub = 0; sub < FILL_LINES_PER_PIXEL; sub++)
+                                    {
+                                        // middle of the sub-row on a canvas FILL_LINES_PER_PIXEL times higher: precise enough for it, still inside this row
+                                        string y = Helpers.PixelToLph(row * FILL_LINES_PER_PIXEL + sub, panel1.Height * FILL_LINES_PER_PIXEL, zoom.View, true);
+                                        rowLines.Append($"line {fillX1} {y} {fillX2} {y} {fillColor}\n");
+                                    }
+                                    // the lines of one row go in one packet, so the packet count doesn't grow
+                                    string lineObjectForAddingAndTransmittingFill = rowLines.ToString();
                                     outputExpression.Append(lineObjectForAddingAndTransmittingFill);
                                     if (TransmitPictureToSerialPort)
                                     {
@@ -411,10 +471,11 @@ namespace LPH_Edit_Viewer
                         else
                         {
                             Stopwatch sw = Stopwatch.StartNew();
-                            double x1 = (double)clickPos.X / panel1.Width * 100;
-                            double y1 = (double)clickPos.Y / panel1.Height * 100;
-                            double x2 = (double)e.X / panel1.Width * 100;
-                            double y2 = (double)e.Y / panel1.Height * 100;
+                            // in world units, so the distance doesn't depend on the zoom
+                            double x1 = (double)zoom.View.ToWorld(clickPos.X, panel1.Width, false);
+                            double y1 = (double)zoom.View.ToWorld(clickPos.Y, panel1.Height, true);
+                            double x2 = (double)zoom.View.ToWorld(e.X, panel1.Width, false);
+                            double y2 = (double)zoom.View.ToWorld(e.Y, panel1.Height, true);
                             DebugWriter.WriteDebug($"rulering from {x1}:{y1} to {x2}:{y2}");
                             double distance = Math.Sqrt(Math.Pow(x1 - x2, 2) + Math.Pow(y1 - y2, 2));
                             lock (_renderLock)
@@ -424,11 +485,7 @@ namespace LPH_Edit_Viewer
                             Task.Run(() =>
                             {
                                 Interaction.MsgBox($"Selected point are {distance} meters apart and calculating it took {sw.ElapsedTicks * 100}ns", MsgBoxStyle.Information, "Tsu-k Interruptive Window");
-                                lock (_renderLock)
-                                {
-                                    tempGraphics.Clear(Color.White);
-                                }
-                                ParseOutputExpression();
+                                RequestRedraw();
                             });
                             clickPos = new Point();
                             isSecondClick = false;
@@ -443,7 +500,7 @@ namespace LPH_Edit_Viewer
                         else
                         {
                             int topPointX = (clickPos.X + e.X) / 2;
-                            decimal topPointXpercent = (decimal)topPointX / panel1.Width * 100;
+                            string topPointXpercent = WX(topPointX);
                             lock (_renderLock)
                             {
                                 tempGraphics.DrawLines(new Pen(currentColor), new Point[] {
@@ -455,10 +512,10 @@ namespace LPH_Edit_Viewer
                             }
                             Guid trianglePolylineGuid = Guid.NewGuid();
                             string triangleData = $"polyline {Helpers.ColorToLph(currentColor)} {trianglePolylineGuid}\n" +
-                                $"pld {trianglePolylineGuid} 0 notLast {topPointXpercent} {(decimal)clickPos.Y / panel1.Height * 100}\n" +
-                                $"pld {trianglePolylineGuid} 1 notLast {(decimal)e.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100}\n" +
-                                $"pld {trianglePolylineGuid} 2 notLast {(decimal)clickPos.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100}\n" +
-                                $"pld {trianglePolylineGuid} 3 last {topPointXpercent} {(decimal)clickPos.Y / panel1.Height * 100}\n";
+                                $"pld {trianglePolylineGuid} 0 notLast {topPointXpercent} {WY(clickPos.Y)}\n" +
+                                $"pld {trianglePolylineGuid} 1 notLast {WX(e.X)} {WY(e.Y)}\n" +
+                                $"pld {trianglePolylineGuid} 2 notLast {WX(clickPos.X)} {WY(e.Y)}\n" +
+                                $"pld {trianglePolylineGuid} 3 last {topPointXpercent} {WY(clickPos.Y)}\n";
                             outputExpression.Append(triangleData);
                             if (TransmitPictureToSerialPort)
                             {
@@ -519,6 +576,10 @@ namespace LPH_Edit_Viewer
 
         private void panel1_MouseDown(object sender, MouseEventArgs e)
         {
+            if (ZoomPanController.IsPanButton(e))
+            {
+                return;
+            }
             if (instrument == SelectedInstrument.Brush && !polylineDrawing)
             {
                 DebugWriter.WriteDebug("panel1_MouseDown/instrumentBrush");
@@ -526,7 +587,7 @@ namespace LPH_Edit_Viewer
                 Guid id = Guid.NewGuid();
                 currentPolylineUuid = id;
                 string polylineHeader = $"polyline {Helpers.ColorToLph(currentColor)} {id}\n";
-                string polylineFirstSegment = $"pld {currentPolylineUuid} {currentPolylinePLDSeq} notLast {(decimal)e.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100}\n";
+                string polylineFirstSegment = $"pld {currentPolylineUuid} {currentPolylinePLDSeq} notLast {WX(e.X)} {WY(e.Y)}\n";
                 currentPolylinePLDSeq++;
                 polylineTempContainer.Append(polylineHeader).Append(polylineFirstSegment);
                 BrushTimer.Start();
@@ -541,13 +602,17 @@ namespace LPH_Edit_Viewer
 
         private void panel1_MouseUp(object sender, MouseEventArgs e)
         {
+            if (ZoomPanController.IsPanButton(e))
+            {
+                return;
+            }
             if (instrument == SelectedInstrument.Brush && polylineDrawing)
             {
                 drawnPolylinesCount++;
                 DebugWriter.WriteDebug($"panel1_MouseUp/instrumentBrush, polyline {drawnPolylinesCount} was drawn");
                 polylineDrawing = false;
                 BrushTimer.Stop();
-                string brushElementData = $"pld {currentPolylineUuid} {currentPolylinePLDSeq} last {(decimal)e.X / panel1.Width * 100} {(decimal)e.Y / panel1.Height * 100}\n";
+                string brushElementData = $"pld {currentPolylineUuid} {currentPolylinePLDSeq} last {WX(e.X)} {WY(e.Y)}\n";
                 polylineTempContainer.Append(brushElementData);
                 outputExpression.Append(polylineTempContainer.ToString());
                 currentPolylinePLDSeq = 0;
@@ -593,7 +658,7 @@ namespace LPH_Edit_Viewer
                 {
                     tempGraphics.DrawLine(new Pen(currentColor), lastCursorPosition, cursorPosition);
                 }
-                string brushElementData = $"pld {currentPolylineUuid} {currentPolylinePLDSeq} notLast {(decimal)cursorPosition.X / panel1.Width * 100} {(decimal)cursorPosition.Y / panel1.Height * 100}\n";
+                string brushElementData = $"pld {currentPolylineUuid} {currentPolylinePLDSeq} notLast {WX(cursorPosition.X)} {WY(cursorPosition.Y)}\n";
                 currentPolylinePLDSeq++;
                 Write(brushElementData);
                 polylineTempContainer.Append(brushElementData);
@@ -606,27 +671,9 @@ namespace LPH_Edit_Viewer
             try
             {
                 outputExpression.RemoveLastObject();
-                lock (_renderLock)
-                {
-                    if (!isRedrawing)
-                    {
-                        graphics.Clear(Color.White);
-                        tempGraphics.Clear(Color.White);
-                    }
-                }
                 if (TransmitPictureToSerialPort)
                     Task.Run(() => Write("cnc_lst"));    // cnc_lst = cancel last
-                Task.Run(() =>
-                {
-                    try
-                    {
-                        ParseOutputExpression();
-                    }
-                    catch
-                    {
-                        Interaction.MsgBox("Error happened while parsing drawing. Try again.", MsgBoxStyle.Critical, "Tsu-k Interruptive Window");
-                    }
-                });
+                RequestRedraw();
             }
             catch
             {
@@ -636,25 +683,7 @@ namespace LPH_Edit_Viewer
 
         private void button9_Click(object sender, EventArgs e)
         {
-            lock (_renderLock)
-            {
-                if (!isRedrawing)
-                {
-                    graphics.Clear(Color.White);
-                    tempGraphics.Clear(Color.White);
-                }
-            }
-            Task.Run(() =>
-            {
-                try
-                {
-                    ParseOutputExpression();
-                }
-                catch
-                {
-                    Interaction.MsgBox("Error happened while parsing drawing. Try again.", MsgBoxStyle.Critical, "Tsu-k Interruptive Window");
-                }
-            });
+            RequestRedraw();
         }
 
         private void button1_Click(object sender, EventArgs e)
@@ -793,7 +822,8 @@ namespace LPH_Edit_Viewer
         }
         public void UpdateTitle(string title)
         {
-            Text = title;
+            baseTitle = title;
+            ShowTitle();
         }
 
         private void StartWaitingForPackets()
@@ -1164,17 +1194,7 @@ namespace LPH_Edit_Viewer
 
         private void Edit_Shown(object sender, EventArgs e)
         {
-            Task.Run(delegate ()
-            {
-                try
-                {
-                    ParseOutputExpression();
-                }
-                catch (Exception ex)
-                {
-                    Interaction.MsgBox($"Error happened while rendering this buffer: {ex}", MsgBoxStyle.Critical, "Tsu-k Interruptive Window");
-                }
-            });
+            RequestRedraw(clear: false);
         }
 
         private void button17_Click(object sender, EventArgs e)
@@ -1351,6 +1371,17 @@ namespace LPH_Edit_Viewer
                         DebugWriter.WriteDebug($"editor failed to disconnect: {ex}");
                     }
                 }
+                if (Modem?.IsModemConnected == true)
+                {
+                    try
+                    {
+                        Modem.Drop(true);
+                    }
+                    catch (VirtualModemsCannotDisconnectCarefullyException)
+                    {
+                        
+                    }
+                }
                 outputExpression.Dispose();
             }
             catch
@@ -1498,8 +1529,8 @@ namespace LPH_Edit_Viewer
                         ViewersCursor cursor = new();
                         try
                         {
-                            cursor.MouseX = (int)(Helpers.ParseDecimal(dataReceivedParts[1]) / 100 * panel1.Width);
-                            cursor.MouseY = (int)(Helpers.ParseDecimal(dataReceivedParts[2]) / 100 * panel1.Height);
+                            cursor.MouseX = zoom.View.ToScreen(Helpers.ParseDecimal(dataReceivedParts[1]), panel1.Width, false);
+                            cursor.MouseY = zoom.View.ToScreen(Helpers.ParseDecimal(dataReceivedParts[2]), panel1.Height, true);
                             cursor.CursorColor = Color.FromArgb(
                                 (int)(Helpers.ParseDecimal(dataReceivedParts[3]) * 255),
                                 (int)(Helpers.ParseDecimal(dataReceivedParts[4]) * 255),
@@ -1519,8 +1550,8 @@ namespace LPH_Edit_Viewer
                         {
                             decimal x_percent_point = Helpers.ParseDecimal(dataReceivedParts[1]);
                             decimal y_percent_point = Helpers.ParseDecimal(dataReceivedParts[2]);
-                            int x_point = (int)(panel1.Width * x_percent_point / 100);
-                            int y_point = (int)(panel1.Height * y_percent_point / 100);
+                            int x_point = zoom.View.ToScreen(x_percent_point, panel1.Width, false);
+                            int y_point = zoom.View.ToScreen(y_percent_point, panel1.Height, true);
                             Color shapeColor = Color.FromArgb((int)(Helpers.ParseDecimal(dataReceivedParts[3] ?? "0") * 255), (int)(Helpers.ParseDecimal(dataReceivedParts[4] ?? "0") * 255), (int)(Helpers.ParseDecimal(dataReceivedParts[5] ?? "0") * 255));
                             lock (_renderLock)
                             {
@@ -1563,16 +1594,17 @@ namespace LPH_Edit_Viewer
                             decimal red_color_line = Helpers.ParseDecimal(dataReceivedParts[5] ?? "0");
                             decimal green_color_line = Helpers.ParseDecimal(dataReceivedParts[6] ?? "0");
                             decimal blue_color_line = Helpers.ParseDecimal(dataReceivedParts[7] ?? "1");
-                            int x_line = (int)(panel1.Width * x_percent_line / 100);
-                            int y_line = (int)(panel1.Height * y_percent_line / 100);
-                            int x_end_line = (int)(panel1.Width * x_end_percent_line / 100);
-                            int y_end_line = (int)(panel1.Height * y_end_percent_line / 100);
                             int red_line = (int)(red_color_line * 255);
                             int green_line = (int)(green_color_line * 255);
                             int blue_line = (int)(blue_color_line * 255);
-                            lock (_renderLock)
+                            // checked even if the line isn't visible in this view: an invalid color must not get into the buffer
+                            Color lineColor = Color.FromArgb(red_line, green_line, blue_line);
+                            if (zoom.View.LineToScreen(x_percent_line, y_percent_line, x_end_percent_line, y_end_percent_line, panel1.Width, panel1.Height, out Point lineStart, out Point lineEnd))
                             {
-                                tempGraphics.DrawLine(new Pen(Color.FromArgb(red_line, green_line, blue_line)), x_line, y_line, x_end_line, y_end_line);
+                                lock (_renderLock)
+                                {
+                                    tempGraphics.DrawLine(new Pen(lineColor), lineStart, lineEnd);
+                                }
                             }
                             outputExpression.Append($"line {x_percent_line} {y_percent_line} {x_end_percent_line} {y_end_percent_line} {Helpers.ColorChannelToLph(red_line)} {Helpers.ColorChannelToLph(green_line)} {Helpers.ColorChannelToLph(blue_line)}\n");
                             /*lock (_renderQueueLock)
@@ -1626,7 +1658,7 @@ namespace LPH_Edit_Viewer
                     case "ans":
                         if (!IsConnectionActive)
                         {
-                            Task.Run(() => MessageBox.Show("Connection established", "Tsu-k Executive"));
+                            Task.Run(() => MessageBox.Show($"Connection established", "Tsu-k Executive"));
                             IsConnectionActive = true;
                             _ = Task.Run(() =>
                             {
@@ -1706,14 +1738,21 @@ namespace LPH_Edit_Viewer
             if (config[1] == "virtual")
             {
                 DebugWriter.WriteDebug("Switching modes: tetronet will be using Virtual Modem to connect");
-                Modem = new VirtualModem(config[2], new(), rawWs: config[3] == "websocket");
+                Modem = TetronetConnection.CreateVirtualModem(config[2], rawWs: config[3] == "websocket");
                 CHUNK_SIZE = 8000;
             }
             else if (config[1] == "ciocil")
             {
                 DebugWriter.WriteDebug("Switching modes: tetronet will be using Low Latency Physical Modem to connect");
-                Modem = new LowLatencyPhysicalModem(config[2].Split(' ')[0], int.Parse(config[2].Split(' ')[1]), config[3] == "serport" ? L1Types.L1_SERIAL : L1Types.L1_INET_TCP, true);
-                CHUNK_SIZE = 500;
+                if (config[3] == "udp")
+                {
+                    Modem = new LowLatencyPhysicalModem(config[2], 0, L1Types.L1_INET_UDP, false);
+                }
+                else
+                {
+                    Modem = new LowLatencyPhysicalModem(config[2].Split(' ')[0], int.Parse(config[2].Split(' ')[1]), config[3] == "serport" ? L1Types.L1_SERIAL : L1Types.L1_INET_TCP, true);
+                }
+                CHUNK_SIZE = 1024;
             }
             else
             {
